@@ -100,12 +100,14 @@ impl PatternTake {
 
     /// End of the take: the bars added past the last recorded note go. The pattern ends at
     /// the end of the bar holding the end of that note, or keeps its original length if
-    /// that is longer.
+    /// that is longer. Its clips in the timeline follow, from its original length (see
+    /// [`crate::follow_pattern_length`]); they do not while it grows during the take.
     pub fn finish(self, project: &mut Project) {
         let bar = project.bar_len();
-        if let Some(p) = project.pattern_mut(self.pattern) {
-            p.length = crate::length_for_end(self.original, self.end, bar);
-        }
+        let length = crate::length_for_end(self.original, self.end, bar);
+        let Some(p) = project.pattern_mut(self.pattern) else { return };
+        p.length = length;
+        crate::follow_pattern_length(&mut project.arrangement, self.pattern, self.original, length);
     }
 }
 
@@ -465,6 +467,35 @@ mod tests {
         // Unknown pattern: nothing happens.
         let take = PatternTake::start(&p, PatternId(999));
         take.finish(&mut p);
+    }
+
+    #[test]
+    fn take_end_resizes_the_clips_from_the_original_length() {
+        let (mut p, pat, ch) = four_bars();
+        let other = p.add_pattern("other", BAR);
+        p.arrangement.clips = vec![
+            Clip { pattern: pat, track: 0, start: 0, len: 4 * BAR },
+            Clip { pattern: pat, track: 1, start: 0, len: 2 * BAR },
+            Clip { pattern: other, track: 0, start: 8 * BAR, len: BAR },
+        ];
+        let lens = |p: &Project| p.arrangement.clips.iter().map(|c| c.len).collect::<Vec<_>>();
+        let mut h = crate::History::new(&p, 100);
+        let mut take = PatternTake::start(&p, pat);
+        take.add_note(&mut p, ch, note(5 * BAR + 480, STEP));
+        take.grow_to_position(&mut p, (8 * BAR + 100) as f64);
+        // Not while the pattern grows during the take.
+        assert_eq!(lens(&p), vec![4 * BAR, 2 * BAR, BAR]);
+        take.finish(&mut p);
+        assert_eq!(p.pattern(pat).unwrap().length, 6 * BAR);
+        assert_eq!(lens(&p), vec![6 * BAR, 2 * BAR, BAR]);
+        assert!(h.commit_if_changed(&p, false));
+        assert!(h.undo(&mut p));
+        assert_eq!(lens(&p), vec![4 * BAR, 2 * BAR, BAR]);
+        // Nothing past the end: the clips keep their length.
+        let take = PatternTake::start(&p, pat);
+        take.grow_to_position(&mut p, (6 * BAR + 100) as f64);
+        take.finish(&mut p);
+        assert_eq!(lens(&p), vec![4 * BAR, 2 * BAR, BAR]);
     }
 
     /// Song mode: 4-bar song with an empty one-bar pattern `a` and a two-bar pattern `b`.

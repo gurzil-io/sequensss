@@ -184,13 +184,16 @@ pub fn show(st: &mut SeqUi, ui: &mut Ui, rect: Rect, project: &mut Project, info
     let mut op = None;
     let mut cols = None;
 
-    // Two fingers: the step paint started by the first finger is cancelled.
+    // Two fingers: the step paint started by the first finger is cancelled (the clips that
+    // followed a growth of the pattern too).
     if pointer.multi
         && st.step_paint.take().is_some()
         && let Some(before) = st.rack.before.take()
         && let Some(p) = project.patterns.iter_mut().find(|p| p.id == before.id)
     {
+        let (id, painted, len) = (before.id, p.length, before.length);
         *p = before;
+        seq_edit::follow_pattern_length(&mut project.arrangement, id, painted, len);
     }
     if !pointer.any_down() {
         st.rack.before = None;

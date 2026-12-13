@@ -423,4 +423,23 @@ mod tests {
         assert!(s.history.undo(&mut s.project));
         assert!(s.notes().is_empty());
     }
+
+    #[test]
+    fn timeline_clips_follow_the_take() {
+        let mut s = Sim::new();
+        let (pat, bar) = (s.pattern, s.bar);
+        s.project.arrangement.clips = vec![Clip { pattern: pat, track: 0, start: 0, len: 4 * bar }, Clip { pattern: pat, track: 1, start: 0, len: 2 * bar }];
+        s.frame();
+        s.history = History::new(&s.project, 100);
+        s.play();
+        s.play_note(s.ticks(5.0) + 480.0, 480.0);
+        s.play_to(s.ticks(7.5));
+        s.stop();
+        let lens = |s: &Sim| s.project.arrangement.clips.iter().map(|c| c.len).collect::<Vec<_>>();
+        assert_eq!(lens(&s), vec![6 * bar, 2 * bar]);
+        // The engine got the new arrangement.
+        assert_eq!(s.sent.as_ref(), Some(&s.project));
+        assert!(s.history.undo(&mut s.project));
+        assert_eq!((s.length(), lens(&s)), (4 * bar, vec![4 * bar, 2 * bar]));
+    }
 }

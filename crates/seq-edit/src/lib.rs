@@ -182,10 +182,11 @@ pub fn set_step(project: &mut Project, pattern: PatternId, channel: ChannelId, s
     if on == step_is_on(pat, channel, step) {
         return;
     }
-    let pat = project.pattern_mut(pattern).unwrap();
     if on {
-        pat.length = length_for_end(pat.length, b, bar);
+        let len = length_for_end(pat.length, b, bar);
+        set_length(project, pattern, len);
     }
+    let pat = project.pattern_mut(pattern).unwrap();
     let notes = pat.notes.entry(channel).or_default();
     if on {
         notes.push(Note { start: a, len: STEP, key, velocity: 100, pan: 0 });
@@ -465,8 +466,43 @@ pub fn set_pattern_length(project: &mut Project, pattern: PatternId, length: Tic
     if p.notes.values().flatten().any(|n| n.start + n.len > length) {
         return false;
     }
-    project.pattern_mut(pattern).unwrap().length = length;
+    set_length(project, pattern, length);
     true
+}
+
+/// Sets a pattern's length (no check); its clips in the timeline follow (see
+/// [`follow_pattern_length`]). Every edit that changes a pattern's length goes through here,
+/// so the clips change in the same undo step.
+pub fn set_length(project: &mut Project, pattern: PatternId, length: Tick) {
+    let Some(p) = project.pattern_mut(pattern) else { return };
+    let old = std::mem::replace(&mut p.length, length);
+    follow_pattern_length(&mut project.arrangement, pattern, old, length);
+}
+
+/// The pattern's length went from `old` to `new`: its clips in the timeline that show it
+/// whole take the new length, like in FL Studio. A clip that the next clip on its track
+/// cuts short counts as whole when it reaches that clip, and stops there again: a clip
+/// never grows over the next one. Clips resized by hand (shorter, or looping the
+/// pattern) stay as they are.
+pub fn follow_pattern_length(arr: &mut Arrangement, pattern: PatternId, old: Tick, new: Tick) {
+    if old == new {
+        return;
+    }
+    // Room before the next clip on the track (starts do not change here).
+    let rooms: Vec<Option<Tick>> = arr
+        .clips
+        .iter()
+        .map(|c| {
+            let next = arr.clips.iter().filter(|o| o.track == c.track && o.start > c.start).map(|o| o.start).min();
+            (c.pattern == pattern).then_some(next.map(|n| n - c.start)).flatten()
+        })
+        .collect();
+    for (c, room) in arr.clips.iter_mut().zip(rooms) {
+        let fit = |len: Tick| room.map_or(len, |r| len.min(r));
+        if c.pattern == pattern && c.len == fit(old) {
+            c.len = fit(new);
+        }
+    }
 }
 
 /// Previous whole-bar length of a pattern (the "− bar" button), if it holds all the notes.
@@ -532,7 +568,7 @@ pub fn set_notes_growing(project: &mut Project, pattern: PatternId, channel: Cha
     } else {
         p.notes.insert(channel, notes.to_vec());
     }
-    p.length = len;
+    set_length(project, pattern, len);
     len
 }
 
@@ -1404,6 +1440,127 @@ mod tests {
 
     fn n(start: Tick, len: Tick, key: u8) -> Note {
         Note { start, len, key, velocity: 100, pan: 0 }
+    }
+
+    fn clip(pattern: PatternId, track: u16, start: Tick, len: Tick) -> Clip {
+        Clip { pattern, track, start, len }
+    }
+
+    fn clip_lens(p: &Project) -> Vec<Tick> {
+        p.arrangement.clips.iter().map(|c| c.len).collect()
+    }
+
+    /// 4-bar pattern `a` and 1-bar pattern `b`, with clips of `a` in the timeline.
+    fn timeline() -> (Project, PatternId, PatternId, ChannelId, Tick) {
+        let (mut p, a, ch) = setup();
+        let bar = p.bar_len();
+        p.pattern_mut(a).unwrap().length = 4 * bar;
+        let b = p.add_pattern("b", bar);
+        (p, a, b, ch, bar)
+    }
+
+    #[test]
+    fn clips_showing_the_whole_pattern_follow_its_length() {
+        let (mut p, a, b, _, bar) = timeline();
+        p.arrangement.clips = vec![
+            // Whole pattern.
+            clip(a, 0, 0, 4 * bar),
+            // Resized by hand: shorter, and looping.
+            clip(a, 1, 0, 3 * bar),
+            clip(a, 2, 0, 8 * bar),
+            // Another pattern of the same length.
+            clip(b, 3, 0, 4 * bar),
+            // Whole pattern, with a clip later on its track.
+            clip(a, 4, 0, 4 * bar),
+            clip(b, 4, 10 * bar, bar),
+        ];
+        set_length(&mut p, a, 6 * bar);
+        assert_eq!(clip_lens(&p), vec![6 * bar, 3 * bar, 8 * bar, 4 * bar, 6 * bar, bar]);
+        set_length(&mut p, a, 2 * bar);
+        assert_eq!(clip_lens(&p), vec![2 * bar, 3 * bar, 8 * bar, 4 * bar, 2 * bar, bar]);
+        assert_eq!(p.pattern(a).unwrap().length, 2 * bar);
+        // Same length: nothing changes.
+        set_length(&mut p, a, 2 * bar);
+        assert_eq!(clip_lens(&p)[0], 2 * bar);
+    }
+
+    #[test]
+    fn clips_never_grow_over_the_next_clip() {
+        let (mut p, a, b, _, bar) = timeline();
+        p.arrangement.clips = vec![
+            // Back to back: the first one has no room.
+            clip(a, 0, 0, 4 * bar),
+            clip(a, 0, 4 * bar, 4 * bar),
+            // Room for one more bar before `b`.
+            clip(a, 1, 0, 4 * bar),
+            clip(b, 1, 5 * bar, bar),
+            // A clip on another track does not count.
+            clip(b, 2, 4 * bar, bar),
+        ];
+        set_length(&mut p, a, 6 * bar);
+        assert_eq!(clip_lens(&p), vec![4 * bar, 6 * bar, 5 * bar, bar, bar]);
+        // No clip overlaps the next one on its track.
+        let clips = &p.arrangement.clips;
+        for c in clips {
+            assert!(!clips.iter().any(|o| o.track == c.track && o.start > c.start && o.start < c.start + c.len), "{c:?}");
+        }
+        // Back: the clips cut short by the next one follow too.
+        set_length(&mut p, a, 4 * bar);
+        assert_eq!(clip_lens(&p), vec![4 * bar, 4 * bar, 4 * bar, bar, bar]);
+        set_length(&mut p, a, 2 * bar);
+        assert_eq!(clip_lens(&p), vec![2 * bar, 2 * bar, 2 * bar, bar, bar]);
+    }
+
+    #[test]
+    fn rack_bars_resize_the_clips_in_one_undo_step() {
+        let (mut p, a, _, _, bar) = timeline();
+        p.arrangement.clips = vec![clip(a, 0, 0, 4 * bar), clip(a, 1, 0, 2 * bar)];
+        let mut h = History::new(&p, 100);
+        // "+"
+        let longer = longer_length(p.pattern(a).unwrap(), bar);
+        assert!(set_pattern_length(&mut p, a, longer));
+        assert!(h.commit_if_changed(&p, false));
+        assert_eq!(clip_lens(&p), vec![5 * bar, 2 * bar]);
+        // "−" twice
+        for _ in 0..2 {
+            let shorter = shorter_length(p.pattern(a).unwrap(), bar).unwrap();
+            assert!(set_pattern_length(&mut p, a, shorter));
+            assert!(h.commit_if_changed(&p, false));
+        }
+        assert_eq!(clip_lens(&p), vec![3 * bar, 2 * bar]);
+        // A refused length changes nothing.
+        p.pattern_mut(a).unwrap().notes.insert(ChannelId(1), vec![n(0, 3 * bar, 60)]);
+        assert!(!set_pattern_length(&mut p, a, 2 * bar));
+        assert_eq!(clip_lens(&p), vec![3 * bar, 2 * bar]);
+        p.pattern_mut(a).unwrap().notes.clear();
+        // Each undo restores the pattern and its clips together.
+        assert!(h.undo(&mut p));
+        assert_eq!((p.pattern(a).unwrap().length, clip_lens(&p)), (4 * bar, vec![4 * bar, 2 * bar]));
+        assert!(h.undo(&mut p));
+        assert!(h.undo(&mut p));
+        assert_eq!((p.pattern(a).unwrap().length, clip_lens(&p)), (4 * bar, vec![4 * bar, 2 * bar]));
+    }
+
+    #[test]
+    fn piano_roll_growth_resizes_the_clips() {
+        let (mut p, a, _, ch, bar) = timeline();
+        p.arrangement.clips = vec![clip(a, 0, 0, 4 * bar), clip(a, 1, 0, 8 * bar)];
+        // A note dragged into bar 6, then back into bar 2 during the same gesture.
+        set_notes_growing(&mut p, a, ch, &[n(5 * bar, STEP, 60)], 4 * bar);
+        assert_eq!(clip_lens(&p), vec![6 * bar, 8 * bar]);
+        set_notes_growing(&mut p, a, ch, &[n(bar, STEP, 60)], 4 * bar);
+        assert_eq!(clip_lens(&p), vec![4 * bar, 8 * bar]);
+        assert_eq!(p.pattern(a).unwrap().length, 4 * bar);
+    }
+
+    #[test]
+    fn step_painted_past_the_end_resizes_the_clips() {
+        let (mut p, a, ch) = setup();
+        let bar = p.bar_len();
+        p.arrangement.clips = vec![clip(a, 0, 0, bar), clip(a, 0, 3 * bar, bar)];
+        set_step(&mut p, a, ch, 20, true);
+        assert_eq!(p.pattern(a).unwrap().length, 2 * bar);
+        assert_eq!(clip_lens(&p), vec![2 * bar, 2 * bar]);
     }
 
     #[test]
