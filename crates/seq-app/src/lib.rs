@@ -6,6 +6,7 @@ mod android_files;
 mod close;
 mod document;
 pub mod files;
+mod recording;
 mod recovery;
 mod update;
 
@@ -15,7 +16,8 @@ pub use files::Files;
 use document::ProjectFile;
 use eframe::egui;
 use rtrb::RingBuffer;
-use seq_edit::{History, PatternTake, Recorder, SlotUpdate};
+use recording::Recording;
+use seq_edit::{History, SlotUpdate};
 use seq_engine::{Compiler, Engine, EngineCmd, EngineEvent, EngineHandle, MidiInMsg, MidiOutMsg, PlayMode, compile, offline};
 use seq_io::audio::{self, AudioOut};
 use seq_io::instruments::{build_slot, sampler_slot};
@@ -44,14 +46,6 @@ enum Hiss {
     Waiting,
     Playing,
     Over,
-}
-
-/// Recording take in progress (see `App::recording_take`).
-struct Take {
-    /// Pattern mode: the pattern recorded into (`None` in Song mode).
-    pattern: Option<PatternTake>,
-    /// Song mode: a note fell outside every clip (said once per take).
-    dropped: bool,
 }
 
 /// What waits for an answer about the unsaved changes.
@@ -110,8 +104,7 @@ struct App {
 
     levels: HashMap<ChannelId, (f32, f32)>,
     master: (f32, f32),
-    recorder: Recorder,
-    take: Option<Take>,
+    recording: Recording,
     confirm: Option<Pending>,
     /// Android: waits for the file picker of a project being saved before going ahead.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -192,8 +185,7 @@ impl App {
             midi_gen: 0,
             levels: HashMap::new(),
             master: (0.0, 0.0),
-            recorder: Recorder::default(),
-            take: None,
+            recording: Recording::default(),
             confirm: None,
             after_save: None,
             restore: None,
@@ -386,7 +378,7 @@ impl App {
         if self.sent_mode != Some(mode) {
             h.send(EngineCmd::SetMode(mode));
             self.sent_mode = Some(mode);
-            self.recorder.clear();
+            self.recording.clear_held();
         }
         if self.sent_loop != Some(self.ui.loop_region) {
             h.send(EngineCmd::SetLoop(self.ui.loop_region));
@@ -403,12 +395,11 @@ impl App {
         if self.sent_recording != Some(self.ui.recording) {
             h.send(EngineCmd::SetRecording(self.ui.recording));
             self.sent_recording = Some(self.ui.recording);
-            self.recorder.clear();
         }
         if self.sent_live != Some(self.ui.channel) {
             h.send(EngineCmd::SetLiveChannel(self.ui.channel));
             // The engine releases the held notes: their note-offs will not be recorded.
-            self.recorder.clear();
+            self.recording.clear_held();
             self.sent_live = Some(self.ui.channel);
         }
     }
@@ -504,46 +495,20 @@ impl App {
         }
     }
 
-    /// Note recorded from MIDI in: into the current pattern (Pattern mode), or into the clip
-    /// under the playhead (Song mode, `tick` = song position).
+    /// Recording setup from the UI (see `recording.rs`).
+    fn record_setup(&self) -> recording::Setup {
+        recording::Setup { recording: self.ui.recording, song_mode: self.ui.song_mode, pattern: self.ui.pattern, grid: self.ui.record_grid() }
+    }
+
+    /// Note recorded from MIDI in (see `Recording::on_recorded`).
     fn on_recorded(&mut self, channel: ChannelId, key: u8, vel: u8, tick: f64, time: f64, on: bool) {
-        if !self.ui.recording {
-            return;
-        }
-        let Some(rec) = self.recorder.event(channel, key, vel, tick, time, on) else { return };
-        let grid = self.ui.record_grid();
-        self.sync_take(true);
-        let Some(take) = self.take.as_mut() else { return };
-        if let Some(pt) = take.pattern.as_mut() {
-            pt.add_note(&mut self.project, rec.channel, rec.to_note(grid));
-        } else if !seq_edit::add_song_recorded_note(&mut self.project, self.ui.pattern, &rec, grid) && !take.dropped {
-            take.dropped = true;
+        let setup = self.record_setup();
+        if self.recording.on_recorded(&mut self.project, &setup, channel, key, vel, tick, time, on) {
             self.ui.status = tr!(
                 "Enregistrement : aucun clip sous la tête de lecture, notes ignorées",
                 "Recording: no clip under the playhead, notes dropped"
             )
             .into();
-        }
-    }
-
-    /// Recording take: the whole take is one undo step. In Pattern mode the engine does not
-    /// loop (the pattern grows).
-    fn recording_take(&self, playing: bool) -> bool {
-        playing && self.ui.recording
-    }
-
-    /// Starts or ends the take (`active`: see `recording_take`). A switch of pattern or mode
-    /// ends it and starts another one. At the end of a Pattern mode take, the bars added past
-    /// the last recorded note go.
-    fn sync_take(&mut self, active: bool) {
-        let want = (!self.ui.song_mode).then_some(self.ui.pattern);
-        if self.take.as_ref().is_some_and(|t| !active || t.pattern.map(|p| p.pattern) != want)
-            && let Some(pt) = self.take.take().and_then(|t| t.pattern)
-        {
-            pt.finish(&mut self.project);
-        }
-        if active && self.take.is_none() {
-            self.take = Some(Take { pattern: want.map(|p| PatternTake::start(&self.project, p)), dropped: false });
         }
     }
 
@@ -699,9 +664,7 @@ impl App {
         self.history.reset(&self.project);
         self.file = file;
         self.ui.reset_for(&self.project);
-        self.recorder.clear();
-        // The take was on the previous project.
-        self.take = None;
+        self.recording.reset();
         self.levels.clear();
         self.update_file_label();
     }
@@ -876,10 +839,8 @@ impl App {
                     self.ui.status = tr!("Pas de sortie audio — voir Réglages", "No audio output — see Settings").into();
                 }
             }
-            UiAction::Stop => {
-                self.send(EngineCmd::Stop);
-                self.recorder.clear();
-            }
+            // The keys still held are recorded as released there (see `Recording`).
+            UiAction::Stop => self.send(EngineCmd::Stop),
             UiAction::Seek(t) => self.send(EngineCmd::Seek(t as f64)),
             UiAction::Preview { channel, key, vel, on } => self.send(EngineCmd::Preview { channel, key, vel, on }),
             UiAction::NewProject(k) => self.answer(ctx, Pending::New(k), close::request(self.is_dirty())),
@@ -1063,6 +1024,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Before the events: once it reads stopped, the notes recorded up to the stop are
+        // in the queue, so they belong to the take that the stop ends.
+        let transport = match &self.handle {
+            Some(h) => recording::Transport::read(&h.shared),
+            None => recording::Transport::default(),
+        };
         self.poll_engine();
         self.poll_update_check();
         #[cfg(target_os = "android")]
@@ -1070,25 +1037,13 @@ impl eframe::App for App {
         #[cfg(not(target_os = "android"))]
         self.on_close_request(ctx);
 
-        let (playing, playhead, pattern, count_in) = match &self.handle {
-            Some(h) => {
-                let pattern = h.shared.pattern();
-                (h.shared.playing(), h.shared.playhead(), pattern, h.shared.count_in())
-            }
-            None => (false, 0.0, None, 0),
-        };
+        let (playhead, count_in) = (transport.playhead, transport.count_in);
         // The count-in shows as playing (Play pauses, i.e. cancels it).
-        let running = playing || count_in > 0;
+        let running = transport.running();
         // Before the commit below: the trim at the end of a take is part of its undo step.
-        self.sync_take(self.recording_take(running));
-        // Recording past the end of the pattern: it grows bar by bar as the playhead goes
-        // (trimmed to the last recorded note at the end of the take).
-        if let Some(pt) = self.take.as_ref().and_then(|t| t.pattern)
-            && playing
-            && pattern == Some(pt.pattern)
-        {
-            pt.grow_to_position(&mut self.project, playhead);
-        }
+        let setup = self.record_setup();
+        self.recording.frame(&mut self.project, &setup, &transport);
+        let taking = Recording::active(&setup, &transport);
         let info = PlaybackInfo { playing: running, playhead, count_in, levels: self.levels.clone(), master: self.master };
         self.ui.loading = self.loader.loading().collect();
         self.ui.can_undo = self.history.can_undo() || self.project != self.saved;
@@ -1117,7 +1072,7 @@ impl eframe::App for App {
         // a recording take is committed when playback stops.
         let gesture = ctx.input(|i| i.pointer.any_down() || i.any_touches())
             || ctx.wants_keyboard_input()
-            || self.recording_take(running);
+            || taking;
         self.history.commit_if_changed(&self.project, gesture);
         #[cfg(target_os = "android")]
         self.share_unsaved();

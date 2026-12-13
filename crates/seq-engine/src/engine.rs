@@ -38,7 +38,7 @@ use crate::sample::SampleData;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use seq_model::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::Thread;
 use std::time::Instant;
 
@@ -91,6 +91,7 @@ pub enum EngineEvent {
     /// Note played via MIDI in while recording. `tick` = position within the region (the
     /// song position in Song mode);
     /// `time` = monotonic time in ticks (does not wrap at the loop end), for note lengths.
+    /// When recording stops (stop, pause, Rec off), the keys still held are released there.
     Recorded { channel: ChannelId, key: u8, vel: u8, tick: f64, time: f64, on: bool },
 }
 
@@ -123,10 +124,14 @@ pub struct MidiOutMsg {
     pub delay_secs: f64,
 }
 
+const PLAYING: u8 = 1;
+const RECORDING: u8 = 2;
+
 /// State read by the UI without locks (atomic values).
 pub struct Shared {
     playhead_bits: AtomicU64,
-    playing: AtomicBool,
+    /// `PLAYING` | `RECORDING` bits.
+    transport: AtomicU8,
     /// Pattern played (Pattern mode), `u64::MAX` in Song mode.
     pattern: AtomicU64,
     count_in: AtomicU32,
@@ -137,7 +142,13 @@ impl Shared {
         f64::from_bits(self.playhead_bits.load(Ordering::Relaxed))
     }
     pub fn playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
+        self.transport().0
+    }
+    /// (playing, recording while playing). Once it reads that playback or recording
+    /// stopped, the events sent until then (notes held, released there) are in the queue.
+    pub fn transport(&self) -> (bool, bool) {
+        let t = self.transport.load(Ordering::Acquire);
+        (t & PLAYING != 0, t & RECORDING != 0)
     }
     /// During the count-in, the beats left including the one sounding (4, 3, 2, 1 in 4/4);
     /// otherwise 0.
@@ -410,7 +421,7 @@ impl Engine {
         let (gb_tx, gb_rx) = RingBuffer::new(256);
         let shared = Arc::new(Shared {
             playhead_bits: AtomicU64::new(0f64.to_bits()),
-            playing: AtomicBool::new(false),
+            transport: AtomicU8::new(0),
             pattern: AtomicU64::new(u64::MAX),
             count_in: AtomicU32::new(0),
         });
@@ -536,7 +547,9 @@ impl Engine {
             *x = 0.0;
         }
         self.shared.playhead_bits.store(self.position().to_bits(), Ordering::Relaxed);
-        self.shared.playing.store(self.playing, Ordering::Relaxed);
+        // After the events of the callback (see `Shared::transport`).
+        let recording = if self.recording && self.playing { RECORDING } else { 0 };
+        self.shared.transport.store(if self.playing { PLAYING } else { 0 } | recording, Ordering::Release);
         let beats_left = self.count_in.map_or(0, |c| {
             let beat = (c.elapsed(self.spt) / c.beat).floor().max(0.0) as u32;
             c.beats.saturating_sub(beat).max(1)
@@ -572,6 +585,7 @@ impl Engine {
             EngineCmd::Pause => {
                 // During the count-in: cancelled, still stopped.
                 self.count_in = None;
+                self.release_recorded_keys();
                 if self.playing {
                     self.stopped = false;
                     let pos = self.position();
@@ -585,6 +599,7 @@ impl Engine {
             }
             EngineCmd::Stop => {
                 self.count_in = None;
+                self.release_recorded_keys();
                 self.stopped = true;
                 self.kill_seq_notes();
                 self.flush_all_arps();
@@ -697,6 +712,9 @@ impl Engine {
             }
             EngineCmd::SetRecording(r) => {
                 if r != self.recording {
+                    if !r {
+                        self.release_recorded_keys();
+                    }
                     // Looping stops or resumes from the current position.
                     self.rebase();
                     self.recording = r;
@@ -1220,6 +1238,23 @@ impl Engine {
 
     fn live_off(&mut self, si: usize, key: u8) {
         self.remove_active_where(0, |a| a.live && a.slot as usize == si && a.key == key);
+    }
+
+    /// Recording stops while keys are held: they are recorded as released here (where it is
+    /// heard, as for the keys played), so the notes they started are kept. Their real
+    /// note-offs come later and are not recorded.
+    fn release_recorded_keys(&mut self) {
+        if !(self.recording && self.playing) {
+            return;
+        }
+        let Some(ch) = self.live_channel else { return };
+        let Some(si) = self.slot_index(ch) else { return };
+        let ago = self.latency * self.sr / self.spt;
+        let tick = self.position_ago(ago);
+        let time = self.clock as f64 / self.spt - ago;
+        for a in self.active.iter().filter(|a| a.live && a.slot as usize == si) {
+            let _ = self.events.push(EngineEvent::Recorded { channel: ch, key: a.key, vel: 0, tick, time, on: false });
+        }
     }
 
     fn drain_midi_in(&mut self, now: Instant) {
@@ -2135,6 +2170,47 @@ mod tests {
         assert_eq!(e.position(), 0.0);
         render_left(&mut e, 96_000, 333);
         assert_eq!(ons(&log), vec![0, 48_000, 3 * 96_000, 3 * 96_000 + 48_000]);
+    }
+
+    #[test]
+    fn keys_held_when_recording_stops_are_released_there() {
+        for (label, stop) in [("stop", EngineCmd::Stop), ("pause", EngineCmd::Pause), ("rec off", EngineCmd::SetRecording(false))] {
+            let (p, ch, _) = project_with_steps(&[], 16);
+            let (mut e, mut h, _log, mut tx) = midi_in_engine(&p, ch);
+            e.handle_cmd(EngineCmd::SetLiveChannel(Some(ch)));
+            e.handle_cmd(EngineCmd::SetRecording(true));
+            e.handle_cmd(EngineCmd::Play);
+            run(&mut e, 250, &[250]);
+            tx.push(midi(true, 60, 100)).unwrap();
+            tx.push(midi(true, 64, 90)).unwrap();
+            tx.push(midi(false, 64, 0)).unwrap();
+            run(&mut e, 250, &[250]); // tick 20
+            e.handle_cmd(stop);
+            // 60 is still held: released at the position where recording stopped.
+            assert_eq!(
+                recorded(&mut h),
+                vec![(ch, 60, 100, 10.0, true), (ch, 64, 90, 10.0, true), (ch, 64, 0, 10.0, false), (ch, 60, 0, 20.0, false)],
+                "{label}"
+            );
+            // The real note-off comes later: not recorded.
+            tx.push(midi(false, 60, 0)).unwrap();
+            run(&mut e, 250, &[250]);
+            assert!(recorded(&mut h).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn keys_held_are_not_released_when_not_recording() {
+        let (p, ch, _) = project_with_steps(&[], 16);
+        let (mut e, mut h, _log, mut tx) = midi_in_engine(&p, ch);
+        e.handle_cmd(EngineCmd::SetLiveChannel(Some(ch)));
+        e.handle_cmd(EngineCmd::Play);
+        tx.push(midi(true, 60, 100)).unwrap();
+        run(&mut e, 250, &[250]);
+        e.handle_cmd(EngineCmd::Stop);
+        e.handle_cmd(EngineCmd::SetRecording(true));
+        e.handle_cmd(EngineCmd::SetRecording(false));
+        assert!(recorded(&mut h).is_empty());
     }
 
     #[test]
