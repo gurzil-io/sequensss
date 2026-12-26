@@ -63,8 +63,7 @@ jobs:
 
   macos:
     needs: test
-    # Self-hosted runner on the Mac, online only while it is awake
-    runs-on: homelab-macos
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
